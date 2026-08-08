@@ -9340,27 +9340,30 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         .return_ty;
         let return_type_span = enclosing_function.spans(self.db()).return_type;
 
-        let mode = enclosing_function
-            .first_overload_or_implementation(db)
-            .evaluation_mode(db);
-
-        let generator_type_params = match mode {
-            EvaluationMode::Sync => declared_return_ty
-                .generator_types(db, env)
-                .map(|types| (types.yield_ty, types.send_ty)),
-            EvaluationMode::Async => declared_return_ty
+        let generator_type_params = if enclosing_function
+            .node(db, self.file(), self.module())
+            .is_async
+        {
+            declared_return_ty
                 .async_generator_types(db, env)
-                .map(|types| (types.yield_ty, types.send_ty)),
+                .map(|types| (types.yield_ty, types.send_ty))
+        } else {
+            declared_return_ty
+                .generator_types(db, env)
+                .map(|types| (types.yield_ty, types.send_ty))
         };
+
         let Some((expected_yield_ty, send_ty)) = generator_type_params else {
             let _ = self.infer_optional_expression(value.as_deref(), TypeContext::default());
             return Type::unknown();
         };
 
         let tcx = TypeContext::new(Some(expected_yield_ty));
+
         let yielded_ty = self
             .infer_optional_expression(value.as_deref(), tcx)
             .unwrap_or_else(|| Type::none(db, env));
+
         let diagnostic_node: AnyNodeRef = value
             .as_deref()
             .map_or_else(|| yield_expression.into(), AnyNodeRef::from);
@@ -9433,7 +9436,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let inner_send_ty = iterable_type
-            .generator_send_type(db, env)
+            .generator_types(db, env)
+            .map(|types| types.send_ty)
             .unwrap_or_else(|| Type::none(db, env));
 
         if !outer_expected
