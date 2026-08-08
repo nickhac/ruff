@@ -6893,6 +6893,13 @@ impl<'db> Type<'db> {
     /// yield type cannot be inferred. Otherwise, returns `(yield_type, send_type)`, where the send
     /// type comes from the annotation's `send` or `asend` method. If the annotation exposes neither
     /// method, the send type defaults to the Python `None` type.
+    ///
+    /// ## Why don't we also try to infer the return type?
+    ///
+    /// In principle, we could synthesize a `return_t` type variable and try to infer it from the
+    /// annotation's `__iter__` method. However, this would be significantly more complicated than
+    /// inferring the yield and return types, and also much less useful in practice: the return type
+    /// of a generator is almost never relevant to real-world code.
     fn iterable_generator_types(
         self,
         db: &'db dyn Db,
