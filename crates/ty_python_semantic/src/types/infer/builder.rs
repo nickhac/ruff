@@ -5006,7 +5006,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let file_scope_id = self.scope().file_scope_id(self.db());
                     let context_ty = if file_scope_id.is_generator_function(self.index) {
                         return_ty
-                            .generator_return_type(db, env)
+                            .generator_types(db, env)
+                            .map(|types| types.return_ty.unwrap_or_else(|| Type::none(db, env)))
                             .unwrap_or(return_ty)
                     } else {
                         return_ty
@@ -9435,8 +9436,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         }
 
-        let inner_send_ty = iterable_type
-            .generator_types(db, env)
+        let inner_generator_types = iterable_type.generator_types(db, env);
+        let inner_send_ty = inner_generator_types
             .map(|types| types.send_ty)
             .unwrap_or_else(|| Type::none(db, env));
 
@@ -9454,8 +9455,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         }
 
-        iterable_type
-            .generator_return_type(db, env)
+        inner_generator_types
+            .and_then(|types| types.return_ty)
             .unwrap_or_else(Type::unknown)
     }
 

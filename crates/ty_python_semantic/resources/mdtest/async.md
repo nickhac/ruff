@@ -309,3 +309,37 @@ async def awaited_operations(value: R | None) -> None:
         result[0]
         accept(result)
 ```
+
+## Regression test: custom awaitable iterators
+
+An early version of the generator type-argument inference introduced by
+<https://github.com/astral-sh/ruff/pull/27598> incorrectly assumed that an iterator with no declared
+return type would return `None`. The `__await__` method is allowed to return `Iterator` rather than
+`Generator`, but `Iterator` does not expose the eventual return value carried by `StopIteration`.
+Such an `await` must therefore be accepted, and its result must be inferred as `Unknown` rather than
+assumed to be `None`.
+
+```py
+from collections.abc import Iterable, Iterator
+
+class CustomAwaitable:
+    def __await__(self) -> Iterator[None]:
+        yield
+
+async def main(value: CustomAwaitable) -> None:
+    result = await value
+    reveal_type(result)  # revealed: Unknown
+```
+
+Accepting an iterator with an unknown return value must not relax the requirement that `__await__`
+returns an iterator. An `Iterable` without an iterator's `__next__` method is not a valid return
+type, so awaiting the following object must produce `invalid-await`.
+
+```py
+class InvalidAwaitable:
+    def __await__(self) -> Iterable[int]:
+        return [1]
+
+async def invalid(value: InvalidAwaitable) -> None:
+    await value  # error: [invalid-await]
+```

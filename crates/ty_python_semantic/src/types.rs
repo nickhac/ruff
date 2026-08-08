@@ -1468,7 +1468,7 @@ fn recursive_type_normalize_type_guard_like<'db, T: TypeGuardLike<'db>>(
 struct GeneratorTypes<'db> {
     yield_ty: Type<'db>,
     send_ty: Type<'db>,
-    return_ty: Type<'db>,
+    return_ty: Option<Type<'db>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6706,11 +6706,23 @@ impl<'db> Type<'db> {
             TypeContext::default(),
         );
         match await_result {
-            Ok(bindings) => bindings
-                .try_map_return_type(db, env, |ty| ty.generator_return_type(db, env))
-                .ok_or_else(|| {
-                    AwaitError::InvalidReturnType(bindings.return_type(db, env), Box::new(bindings))
-                }),
+            Ok(bindings) => {
+                let iterator_ty = KnownClass::Iterator.to_instance_unknown(db, env);
+                bindings
+                    .try_map_return_type(db, env, |ty| {
+                        ty.is_assignable_to(db, env, iterator_ty).then(|| {
+                            ty.generator_types(db, env)
+                                .and_then(|generator_types| generator_types.return_ty)
+                                .unwrap_or_else(Type::unknown)
+                        })
+                    })
+                    .ok_or_else(|| {
+                        AwaitError::InvalidReturnType(
+                            bindings.return_type(db, env),
+                            Box::new(bindings),
+                        )
+                    })
+            }
             Err(call_error) => Err(AwaitError::Call(call_error)),
         }
     }
@@ -6725,7 +6737,7 @@ impl<'db> Type<'db> {
             return Some(GeneratorTypes {
                 yield_ty: self,
                 send_ty: self,
-                return_ty: self,
+                return_ty: Some(self),
             });
         }
 
@@ -6754,37 +6766,30 @@ impl<'db> Type<'db> {
             Type::TypeVar(return_t),
         ];
         let generator_ty = KnownClass::Generator.to_specialized_instance(db, env, &generator_spec);
-        let solutions =
-            self.infer_generator_type_arguments(db, env, generator_ty, [yield_t, send_t, return_t]);
-
-        if let Some([yield_ty, send_ty, return_ty]) = solutions {
+        if let Some([yield_ty, send_ty, return_ty]) =
+            self.infer_generator_type_arguments(db, env, generator_ty, [yield_t, send_t, return_t])
+        {
             return Some(GeneratorTypes {
                 yield_ty,
                 send_ty,
-                return_ty,
+                return_ty: Some(return_ty),
             });
         }
 
-        let yield_t = BoundTypeVarInstance::synthetic(
-            db,
-            env,
-            Name::new_static("YieldT2"),
-            TypeVarVariance::Covariant,
-        );
         let iterable_ty =
             KnownClass::Iterable.to_specialized_instance(db, env, &[Type::TypeVar(yield_t)]);
-        let yield_ty = self.iterable_generator_yield_type(
+        let (yield_ty, send_ty) = self.iterable_generator_types(
             db,
             env,
             KnownClass::Generator,
             iterable_ty,
             yield_t,
+            send_t,
         )?;
-        let none = Type::none(db, env);
         Some(GeneratorTypes {
             yield_ty,
-            send_ty: none,
-            return_ty: none,
+            send_ty,
+            return_ty: None,
         })
     }
 
@@ -6822,25 +6827,17 @@ impl<'db> Type<'db> {
             return Some(AsyncGeneratorTypes { yield_ty, send_ty });
         }
 
-        let yield_t = BoundTypeVarInstance::synthetic(
-            db,
-            env,
-            Name::new_static("YieldT2"),
-            TypeVarVariance::Covariant,
-        );
         let iterable_ty =
             KnownClass::AsyncIterable.to_specialized_instance(db, env, &[Type::TypeVar(yield_t)]);
-        let yield_ty = self.iterable_generator_yield_type(
+        let (yield_ty, send_ty) = self.iterable_generator_types(
             db,
             env,
             KnownClass::AsyncGenerator,
             iterable_ty,
             yield_t,
+            send_t,
         )?;
-        Some(AsyncGeneratorTypes {
-            yield_ty,
-            send_ty: Type::none(db, env),
-        })
+        Some(AsyncGeneratorTypes { yield_ty, send_ty })
     }
 
     /// Solve the type variables that make this type assignable to a synthetic protocol instance.
@@ -6890,15 +6887,21 @@ impl<'db> Type<'db> {
         }
     }
 
-    /// Infer an iterable's yield type only if its annotation can describe a generator instance.
-    fn iterable_generator_yield_type(
+    /// Infer the yield and send types of an iterable annotation that can describe a generator.
+    ///
+    /// Returns `None` when the annotation cannot describe an instance of `generator_class` or its
+    /// yield type cannot be inferred. Otherwise, returns `(yield_type, send_type)`, where the send
+    /// type comes from the annotation's `send` or `asend` method. If the annotation exposes neither
+    /// method, the send type defaults to the Python `None` type.
+    fn iterable_generator_types(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         generator_class: KnownClass,
         iterable_ty: Type<'db>,
         yield_t: BoundTypeVarInstance<'db>,
-    ) -> Option<Type<'db>> {
+        send_t: BoundTypeVarInstance<'db>,
+    ) -> Option<(Type<'db>, Type<'db>)> {
         // An iterable annotation can describe a generator, but a concrete iterable such as `str`
         // cannot. Avoid extracting a yield type from annotations that reject generator instances.
         if !generator_class
@@ -6908,17 +6911,35 @@ impl<'db> Type<'db> {
             return None;
         }
 
-        self.infer_generator_type_arguments(db, env, iterable_ty, [yield_t])
-            .map(|[yield_ty]| yield_ty)
-    }
+        let [yield_ty] = self.infer_generator_type_arguments(db, env, iterable_ty, [yield_t])?;
 
-    fn generator_return_type(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-    ) -> Option<Type<'db>> {
-        self.generator_types(db, env)
-            .map(|generator_types| generator_types.return_ty)
+        let (send_name, send_return_ty) = if generator_class == KnownClass::Generator {
+            ("send", Type::object())
+        } else {
+            (
+                "asend",
+                KnownClass::Awaitable.to_specialized_instance(db, env, &[Type::object()]),
+            )
+        };
+
+        let expected_send_signature = Signature::new(
+            Parameters::standard([
+                Parameter::positional_only(Some(Name::new_static("self"))),
+                Parameter::positional_only(Some(Name::new_static("value")))
+                    .with_annotated_type(Type::TypeVar(send_t)),
+            ]),
+            send_return_ty,
+        );
+
+        let send_method = CallableType::function_like(db, expected_send_signature);
+        let proto_to_test = Type::protocol_with_methods(db, env, [(send_name, send_method)]);
+
+        let send_ty = self
+            .infer_generator_type_arguments(db, env, proto_to_test, [send_t])
+            .map(|[send_ty]| send_ty)
+            .unwrap_or_else(|| Type::none(db, env));
+
+        Some((yield_ty, send_ty))
     }
 
     /// Return the instance approximation, discarding whether the projection is exact.
